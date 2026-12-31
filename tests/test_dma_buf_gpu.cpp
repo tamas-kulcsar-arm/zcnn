@@ -24,7 +24,7 @@
 namespace {
 
 // Only the synthetic producer writes pixels through a CPU mapping. The importer
-// sees an fd, and the test reads back only the final network output.
+// sees an fd, and the test reads back only the small output tensors.
 struct Slot
 {
     Slot() : fd(-1)
@@ -142,6 +142,22 @@ static int test_nv12(int heap, const ncnn::VulkanDevice* vkdev, bool split)
     if (pipeline.create(transform, net.opt))
         return 1;
 
+#if NCNN_INT8
+    // Test both multiplier layouts on values away from rounding boundaries.
+    ncnn::DmaBufTransform quantized = transform;
+    quantized.int8_scale_count = split ? 3 : 1;
+    quantized.int8_scale[0] = 2.f;
+    quantized.int8_scale[1] = 1.75f;
+    quantized.int8_scale[2] = 0.75f;
+    ncnn::ImportDmaBufPipeline int8_pipeline(vkdev);
+    if (int8_pipeline.create(quantized, net.opt))
+        return 1;
+    ncnn::Mat scales(quantized.int8_scale_count, quantized.int8_scale);
+    ncnn::Option cpu;
+    cpu.num_threads = 1;
+    cpu.use_packing_layout = false;
+#endif
+
     ncnn::VkDmaBufImage image(vkdev);
     std::weak_ptr<int> pending;
     for (int frame = 0; frame < 2; frame++)
@@ -194,6 +210,7 @@ static int test_nv12(int heap, const ncnn::VulkanDevice* vkdev, bool split)
         if (cmd.submit_and_wait() || result.empty() || result.dims != 3 || result.w != 3 || result.h != 3 || result.c != 3 || result.elempack != 1 || result.elemsize != sizeof(float))
             return 1;
 
+        ncnn::Mat normalized(3, 3, 3);
         for (int j = 0; j < 3; j++)
             for (int i = 0; i < 3; i++)
             {
@@ -204,7 +221,9 @@ static int test_nv12(int heap, const ncnn::VulkanDevice* vkdev, bool split)
                 float rgb[] = {luma + 1.402f * v, luma - 0.344136f * u - 0.714136f * v, luma + 1.772f * u};
                 for (int c = 0; c < 3; c++)
                 {
-                    float expected = fmaxf(0.f, (rgb[c] - 128.f) * transform.norm[c]);
+                    float value = (rgb[c] - transform.mean[c]) * transform.norm[c];
+                    normalized.channel(c).row(j)[i] = value;
+                    float expected = fmaxf(0.f, value);
                     float actual = result.channel(c).row(j)[i];
                     if (!(fabsf(actual - expected) < 0.0002f))
                     {
@@ -213,7 +232,33 @@ static int test_nv12(int heap, const ncnn::VulkanDevice* vkdev, bool split)
                     }
                 }
             }
+
+#if NCNN_INT8
+        // The producer still owns this completed frame. Read it again after the
+        // ReLU submission, comparing signed bytes before any activation.
+        ncnn::Mat reference, actual;
+        ncnn::quantize_to_int8(normalized, reference, scales, cpu);
+        ncnn::VkMat tensor;
+        ncnn::VkCompute quantize(vkdev);
+        if (reference.empty() || quantize.record_import_dma_buf(&int8_pipeline, image, tensor, net.opt))
+            return 1;
+        quantize.record_clone(tensor, actual, net.opt);
+        if (quantize.submit_and_wait() || actual.empty() || actual.dims != 3 || actual.w != 3 || actual.h != 3 || actual.c != 3 || actual.elempack != 1 || actual.elemsize != 1)
+            return 1;
+        for (int c = 0; c < 3; c++)
+        {
+            // Each channel has nine active bytes followed by alignment padding.
+            if (memcmp(reference.channel(c).data, actual.channel(c).data, 9) != 0)
+            {
+                fprintf(stderr, "INT8 mismatch split=%d frame=%d channel=%d\n", split, frame, c);
+                return 1;
+            }
+        }
+#endif
     }
+#if NCNN_INT8
+    fprintf(stderr, "PASS %s NV12 -> INT8 (%d scales), exact ncnn quantizer match\n", split ? "split" : "shared", quantized.int8_scale_count);
+#endif
     fprintf(stderr, "PASS %s NV12 -> Vulkan ReLU, two frames on one import\n", split ? "split" : "shared");
     return 0;
 }

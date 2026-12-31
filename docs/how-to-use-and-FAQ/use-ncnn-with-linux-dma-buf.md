@@ -29,8 +29,9 @@ introduce transfers. Measure those independently.
 
 Run these commands in the ZCNN checkout. The current MiniPipes SDK script builds
 a separate CPU configuration. Use a fresh build directory so an old SDK cache
-cannot override these settings. The default upstream options for the standard
-library, strings, Input and ReLU layers should remain enabled.
+cannot override these settings. Keep the standard library, strings, Input and
+ReLU layers enabled. For the INT8 checks, also keep the default Quantize and
+Convolution layers enabled.
 
 ```sh
 git status -sb
@@ -40,7 +41,7 @@ git submodule status glslang
 
 cmake -S . -B build-linux-dmabuf \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DNCNN_VULKAN=ON -DNCNN_LINUX_DMABUF=ON -DNCNN_SIMPLEVK=ON \
+  -DNCNN_VULKAN=ON -DNCNN_LINUX_DMABUF=ON -DNCNN_SIMPLEVK=ON -DNCNN_INT8=ON \
   -DNCNN_BUILD_TESTS=ON -DNCNN_BUILD_TOOLS=OFF \
   -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_BENCHMARK=OFF
 cmake --build build-linux-dmabuf --parallel 4 --target \
@@ -120,8 +121,15 @@ build-linux-dmabuf/tests/test_dma_buf_shader
 Uses ordinary uploaded fixture buffers to isolate the shader from external-memory
 support. Checks eight source formats, unaligned rows, crop, bilinear sampling,
 letterbox, BGR order, normalization and channel padding in FP32 and, if supported,
-FP16. A separate FP32 pass feeds the tensor directly to Vulkan ReLU. This stage
-does not exercise the Linux importer.
+FP16. A separate FP32 pass feeds the tensor directly to Vulkan ReLU.
+
+With INT8 enabled, expect exact agreement with `ncnn::quantize_to_int8` for all
+active bytes, including one- and three-scale inputs, sign, half-integer ties,
+saturation, grayscale and odd row widths. The test forces packed word stores
+and also runs native byte stores when supported. A 1 × 1 Vulkan INT8 convolution
+compares direct INT8 input with the same model fed FP32. Both outputs must match
+and the direct path must record fewer workgroups. The exact counts depend on the
+device. This stage does not exercise the Linux importer.
 
 ### 3. Known pixels in real DMA-BUFs
 
@@ -135,7 +143,9 @@ The synthetic producer maps a heap allocation for a synchronized CPU write, then
 unmaps it. The importer sees only the descriptor. The test processes two distinct
 3 × 3 NV12 frames on a cached import, then repeats with separate Y and UV allocations.
 It checks offsets, pitches, numeric output through Vulkan ReLU and retention of a
-per-frame lease. Expect two PASS lines for shared and split storage. A missing heap
+per-frame lease. Expect two PASS lines for shared and split storage. With INT8
+enabled, two further PASS lines check fused quantization against ncnn's CPU
+quantizer for those same DMA-BUFs. A missing heap
 does not preclude camera export. A successful heap import proves only this exporter
 works on this device.
 
@@ -227,6 +237,42 @@ Replace the example blob names with the model's actual ones. For CPU result
 parsing, call `cmd.record_download(output, result, net.opt)` before submission
 and access the resulting `ncnn::Mat` only after successful completion.
 
+### Direct INT8 input
+
+The default `int8_scale_count = 0` preserves FP32 or FP16 input, even if a model
+has quantized weights. Enable direct quantization only when the first consumer
+accepts signed INT8 activations with known calibration. For example, before
+`t.validate(frame)` and `pipeline.create(t, net.opt)` above, set the multiplier
+from the first quantized convolution's input calibration.
+
+```cpp
+t.int8_scale_count = 1;
+t.int8_scale[0] = 2.f; // Example from the test graph. Use your model's actual value.
+```
+
+In this fork, `Convolution_vulkan::forward_int8` skips its Quantize pass when
+the input already has eight bits per element. Supply the layer's
+`bottom_blob_int8_scales[0]` multiplier. Weight scales serve a different
+purpose. Keep the same color order, padding and normalization as calibration.
+The importer does not infer a scale from the model. A wrong multiplier can
+produce plausible but incorrect results.
+
+For consumers that explicitly support per-channel activations, RGB and BGR
+accept a count of three with multipliers in **output** order. Gray accepts one.
+All active multipliers must be finite and positive. The shader computes
+`(pixel - mean[c]) * norm[c]` in FP32, multiplies by the selected scale, rounds
+ties away from zero and saturates to the ncnn range `[-127, 127]`. The zero
+point is fixed at zero. Asymmetric and unsigned quantization are unsupported.
+Comparison uses FP32 preprocessing as the reference. Intermediate FP16 rounding
+can change values near a threshold.
+
+The shader writes a signed-byte pack1 tensor in the same dispatch as conversion.
+If native byte stores are unavailable or disabled, each invocation owns a
+32-bit word containing up to four adjacent pixels in the same channel, including
+across row boundaries. Both paths use the same planar layout and channel stride.
+Scales are pipeline specialization constants. Recreate the pipeline when they
+change. With `NCNN_INT8=OFF`, validation rejects nonzero scale counts.
+
 ### Layout and ownership contract
 
 - Input formats are GRAY, RGB, BGR, RGBA, BGRA, NV12, I420 and YUY2 (YUYV).
@@ -252,10 +298,10 @@ and access the resulting `ncnn::Mat` only after successful completion.
   layout changes, even when the kernel recycles an FD number.
 - Crop and output extents of zero use the remaining image or rectangle. Resize
   uses pixel-center bilinear sampling by default or nearest sampling with
-  `bilinear = false`. Output is RGB, BGR or gray in planar pack1 FP32 or FP16
+  `bilinear = false`. Output is RGB, BGR or gray in planar pack1 FP32, FP16 or INT8
   storage. Use the tensor's `cstep` for channel spacing. Normalization is
   `(pixel - mean[c]) * norm[c]`, including letterbox pixels. Default mean is
-  zero and norm is one. Quantized, BF16 and rotated outputs are outside this path.
+  zero and norm is one. BF16 and rotated outputs are outside this path.
 - A [foreign queue ownership transfer](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_queue_family_foreign.html)
   does not wait for an unfinished camera frame. The producer must supply a ready
   frame via DQBUF or a completed producer fence. There is no automatic sync-file
@@ -288,6 +334,7 @@ VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
 | --- | --- |
 | No hardware GPU | Compare host and container `vulkaninfo`, the render node, group membership, ICD and architecture. Use the GPU name printed by ncnn. |
 | Shader compilation or wrong output | Check the pinned glslang revision, four storage bindings, 25 push constants and channel padding. Compare FP32 before FP16. The shader probe isolates this from the importer. |
+| INT8 mismatch | Check the input multiplier, normalization, channel order and tensor stride. Compare only active bytes. Force `opt.use_int8_storage = false` to isolate the packed-store path. Verify that the first layer accepts prequantized input. |
 | `VkDmaBufImage::supported` is false | Check `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_queue_family_foreign`, external-buffer query support and storage-buffer importability. Log `import_features` in `src/dma_buf.cpp`. An extension alone does not guarantee a compatible allocation. Preserve correct foreign ownership semantics. |
 | Missing heap or `EACCES` | Check available device nodes, group access and kernel support. Try the independent camera path. A regular file or plain memfd cannot stand in for a DMA-BUF. |
 | `VIDIOC_S_FMT` or `VIDIOC_EXPBUF` | Verify exact YUYV/NV12 mode, progressive single-planar capture, and export support. MJPEG requires decoding. Record the camera driver and negotiated layout. If export is unsupported, investigate a separately allocated pool via `V4L2_MEMORY_DMABUF` as a follow-up. |
@@ -327,5 +374,6 @@ repository. The existing `backend` selection alone does not activate this path.
 | Linux x86-64 target, Zig 0.13 cross toolchain, SimpleVK | Built the Vulkan library and linked all four test executables. No Linux runtime was available. |
 | Linux x86-64 target, Vulkan 1.3.282 headers | Compiled the importer, GPU and command sources and all four test translation units with SimpleVK disabled. No system-loader run. |
 | Apple Silicon M4 Pro, MoltenVK | A temporary test copy relaxed the Linux-only configure guard. The descriptor test passed. The ordinary-buffer shader passed all eight formats in FP32 and FP16, plus FP32 Vulkan ReLU. The shipping guard remains Linux-only. |
+| Apple Silicon M4 Pro, MoltenVK, INT8 | Native and packed stores matched ncnn's quantizer byte for byte. The tiny identity convolution returned identical values with three recorded graph workgroups for FP32 and one for direct INT8. This measures only the test graph's recorded work. |
 | Apple Silicon CPU-only ZCNN namespace build | `test_net` and `test_mat_pixel` passed with Vulkan disabled. |
 | Linux DMA heap and V4L2 | Pending. No evidence yet for actual FD import, foreign ownership transfers, camera reuse or sustained throughput on SteamOS. |

@@ -18,8 +18,10 @@ target, headers and namespace still use `ncnn`.
 
 1. Record OS, kernel, driver, GPU, available devices and selected camera modes.
    Verify the GPU inside the environment that will run the probes.
-2. Build all four targets with `NCNN_LINUX_DMABUF=ON`, `NCNN_VULKAN=ON` and
-   `NCNN_BUILD_TESTS=ON`. Run the descriptor test, then the ordinary Vulkan shader test.
+2. Build all four targets with `NCNN_LINUX_DMABUF=ON`, `NCNN_VULKAN=ON`,
+   `NCNN_INT8=ON` and `NCNN_BUILD_TESTS=ON`. Run the descriptor test, then the
+   ordinary Vulkan shader test. Verify exact INT8 bytes and the first convolution
+   with both FP32 and prequantized input.
 3. Exercise shared and split NV12 DMA-BUF imports through Vulkan ReLU with
    `test_dma_buf_gpu`. Run `test_dma_buf_camera` with an authorized V4L2 capture device
    and supported YUYV or NV12 mode. They are independent. If the heap is unavailable,
@@ -48,6 +50,9 @@ target, headers and namespace still use `ncnn`.
 - Keep the CPU-free input path measurable separately from GPU output readback,
   downstream model fallbacks, camera driver internals and display work. Use the tiny
   test graph before attempting a real model.
+- INT8 is opt-in via `DmaBufTransform::int8_scale_count`. Preserve the symmetric
+  ncnn quantizer and its calibrated input multiplier. A stock INT8 convolution
+  consumes one activation scale. Compare active bytes only, excluding channel padding.
 
 ## Source map
 
@@ -57,8 +62,8 @@ target, headers and namespace still use `ncnn`.
 | Vulkan discovery and compatibility declarations | `src/gpu.h`, `src/gpu.cpp`, `src/vulkan_header_fix.h` |
 | Public types, bounds, import and tensor preparation | `src/dma_buf.h`, `src/dma_buf.cpp` |
 | Ownership barriers, lifetime and dispatch | `src/command.h`, `src/command.cpp` |
-| Fused conversion and normalization | `src/convert_dma_buf.comp` |
-| Descriptor, shader, heap and camera tests | `tests/test_dma_buf*.cpp`, `tests/CMakeLists.txt` |
+| Fused conversion, normalization and INT8 output | `src/convert_dma_buf.comp`, `src/dma_buf_shader.h` |
+| Descriptor, shader, heap and camera tests | `tests/test_dma_buf*.cpp`, `tests/dma_buf_int8_conv.h`, `tests/CMakeLists.txt` |
 
 The initial macOS verification covered cross-compilation, descriptor checks and
 shader arithmetic. **Real Linux FD import, queue ownership and camera reuse remain

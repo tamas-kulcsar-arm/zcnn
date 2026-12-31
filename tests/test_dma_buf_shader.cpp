@@ -3,13 +3,107 @@
 #include "command.h"
 #include "datareader.h"
 #include "dma_buf.h"
-#include "layer_shader_type.h"
+#include "dma_buf_shader.h"
 #include "net.h"
 #include "option.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#if NCNN_INT8
+#include "dma_buf_int8_conv.h"
+
+// Use the runtime's actual Quantize layer on FP32 reference pixels. Channel
+// padding is allocator-owned and may differ between CPU and Vulkan tensors.
+static int check_int8(const ncnn::VulkanDevice* dev, const ncnn::Option& opt, const ncnn::VkMat& src,
+                      const ncnn::Mat& pixels, std::vector<ncnn::vk_constant_type> constants, const ncnn::VkMat* conv_input)
+{
+    ncnn::Option cpu;
+    cpu.num_threads = 1;
+    cpu.use_packing_layout = false;
+    const int format = constants[0].u32 & 15;
+    for (int count = 1; count <= pixels.c; count += 2)
+    {
+        ncnn::DmaBufTransform t;
+        t.output_type = (constants[0].u32 >> 7) & 3;
+        t.int8_scale_count = count;
+        t.int8_scale[0] = 2.f;
+        t.int8_scale[1] = 0.5f;
+        t.int8_scale[2] = 3.75f;
+        ncnn::Mat scales(count, t.int8_scale);
+        ncnn::Mat reference;
+        ncnn::quantize_to_int8(pixels, reference, scales, cpu);
+        if (reference.empty() || reference.elemsize != 1 || reference.elempack != 1)
+            return 1;
+
+        // Force the packed fallback even on hardware that supports byte stores.
+        for (int native = 0; native <= (int)dev->info.support_int8_storage(); native++)
+        {
+            ncnn::Option shader = opt;
+            shader.use_int8_storage = native != 0;
+            ncnn::Pipeline pipeline(dev);
+            bool packed = false;
+            if (ncnn::dma_buf_detail::create_shader(pipeline, t, shader, packed) || packed == (native != 0))
+                return 1;
+            ncnn::VkMat dst(pixels.w, pixels.h, pixels.c, 1u, 1, opt.blob_vkallocator);
+            if (dst.empty()) return 1;
+            constants[13].u32 = (unsigned int)dst.cstep;
+            std::vector<ncnn::VkMat> bindings(3, src);
+            bindings.push_back(dst);
+            ncnn::VkCompute cmd(dev);
+            ncnn::Mat grid(dst.w, packed ? (dst.h + 3) / 4 : dst.h, (void*)0);
+            cmd.record_pipeline(&pipeline, bindings, std::vector<ncnn::VkImageMat>(), constants, grid);
+            ncnn::Mat result;
+            cmd.record_clone(dst, result, opt);
+            if (cmd.submit_and_wait() || result.empty() || result.w != pixels.w || result.h != pixels.h || result.c != pixels.c || result.elemsize != 1)
+                return 1;
+            for (int c = 0; c < pixels.c; c++)
+            {
+                const signed char* actual = result.channel(c);
+                const signed char* expected = reference.channel(c);
+                for (int i = 0; i < pixels.w * pixels.h; i++)
+                {
+                    if (actual[i] != expected[i])
+                    {
+                        fprintf(stderr, "INT8 format=%d native=%d scales=%d channel=%d index=%d expected=%d got=%d\n", format, native, count, c, i, expected[i], actual[i]);
+                        return 1;
+                    }
+                }
+            }
+            if (conv_input && count == 1 && native == (int)dev->info.support_int8_storage() && check_int8_conv(dev, opt, *conv_input, dst))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_int8_gray(const ncnn::VulkanDevice* dev, const ncnn::Option& opt)
+{
+    // Both signs of half-integer ties, saturation and a partial final word.
+    const unsigned char row[] = {0, 1, 125, 127, 128, 129, 131, 254, 255};
+    ncnn::Mat fixture(21);
+    ncnn::Mat pixels(9, 9, 1);
+    memset(fixture.data, 0, 84);
+    for (int i = 0; i < 81; i++)
+    {
+        ((unsigned char*)fixture.data)[i] = row[i % 9];
+        pixels[i] = (row[i % 9] - 128.f) * 0.75f;
+    }
+    ncnn::VkMat src;
+    ncnn::VkCompute cmd(dev);
+    cmd.record_clone(fixture, src, opt);
+    if (cmd.submit_and_wait() || src.empty()) return 1;
+    std::vector<ncnn::vk_constant_type> constants(25);
+    constants[0].u32 = ncnn::DmaBufImageInfo::GRAY | 64u | (3u << 7);
+    constants[2].u32 = 9;
+    constants[9].u32 = constants[10].u32 = constants[11].u32 = constants[12].u32 = 9;
+    constants[16].u32 = constants[17].u32 = 9;
+    constants[19].f = 128.f;
+    constants[22].f = 0.75f;
+    return check_int8(dev, opt, src, pixels, constants, 0);
+}
+#endif // NCNN_INT8
 
 static int run(const ncnn::VulkanDevice* dev, bool fp16, bool relu)
 {
@@ -40,8 +134,8 @@ static int run(const ncnn::VulkanDevice* dev, bool fp16, bool relu)
     }
 
     ncnn::Pipeline pipeline(dev);
-    pipeline.set_optimal_local_size_xyz(8, 8, 1);
-    if (pipeline.create(ncnn::LayerShaderType::convert_dma_buf, opt, std::vector<ncnn::vk_specialization_type>()) || pipeline.shader_info().binding_count != 4 || pipeline.shader_info().push_constant_count != 25)
+    bool packed = false;
+    if (ncnn::dma_buf_detail::create_shader(pipeline, ncnn::DmaBufTransform(), opt, packed) || packed)
     {
         fprintf(stderr, "Failed to compile or reflect the conversion shader\n");
         return 1;
@@ -146,7 +240,18 @@ static int run(const ncnn::VulkanDevice* dev, bool fp16, bool relu)
                     return 1;
                 }
             }
+#if NCNN_INT8
+        if (!fp16 && !relu && check_int8(dev, opt, src, output, constants, format == Image::NV12 ? &dst : 0))
+            return 1;
+#endif
     }
+#if NCNN_INT8
+    if (!fp16 && !relu)
+    {
+        if (check_int8_gray(dev, opt)) return 1;
+        fprintf(stderr, "PASS INT8 matches ncnn Quantize byte-for-byte, eight formats, gray output, ties and saturation, packed%s stores\n", dev->info.support_int8_storage() ? " and native" : "");
+    }
+#endif
     fprintf(stderr, "PASS eight input formats, crop, bilinear, padding, BGR and normalization in fp%d%s\n", fp16 ? 16 : 32, relu ? " -> Vulkan ReLU" : "");
     return 0;
 }

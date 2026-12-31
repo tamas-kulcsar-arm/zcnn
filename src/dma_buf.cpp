@@ -4,12 +4,10 @@
 
 #if NCNN_LINUX_DMABUF
 
-#include "layer_shader_type.h"
-#include "option.h"
+#include "dma_buf_shader.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -21,12 +19,13 @@ DmaBufImageInfo::DmaBufImageInfo()
 }
 
 DmaBufTransform::DmaBufTransform()
-    : crop_x(0), crop_y(0), crop_width(0), crop_height(0), width(0), height(0), left(0), top(0), content_width(0), content_height(0), output_type(RGB), bilinear(true), pad(0.f)
+    : crop_x(0), crop_y(0), crop_width(0), crop_height(0), width(0), height(0), left(0), top(0), content_width(0), content_height(0), output_type(RGB), bilinear(true), pad(0.f), int8_scale_count(0)
 {
     for (int i = 0; i < 3; i++)
     {
         mean[i] = 0.f;
         norm[i] = 1.f;
+        int8_scale[i] = 1.f;
     }
 }
 
@@ -83,14 +82,6 @@ static int plane_ranges(const DmaBufImageInfo& image, size_t ranges[3])
     return count;
 }
 
-// ncnn may be compiled with -ffast-math, including finite-math-only.
-static bool finite_value(float v)
-{
-    uint32_t bits;
-    memcpy(&bits, &v, sizeof(bits));
-    return (bits & 0x7f800000u) != 0x7f800000u;
-}
-
 static int resolve_transform(const DmaBufImageInfo& image, DmaBufTransform& t)
 {
     // Bounded extents also keep the nearest-neighbour coordinate products in uint32.
@@ -108,10 +99,12 @@ static int resolve_transform(const DmaBufImageInfo& image, DmaBufTransform& t)
     if (!t.content_height) t.content_height = t.height - t.top;
     if (t.content_width < 1 || t.content_width > t.width - t.left || t.content_height < 1 || t.content_height > t.height - t.top)
         return -1;
-    if (t.output_type < DmaBufTransform::RGB || t.output_type > DmaBufTransform::GRAY || !finite_value(t.pad) || t.pad < 0.f || t.pad > 255.f)
+    if (!dma_buf_detail::valid_scales(t))
+        return -1;
+    if (t.output_type < DmaBufTransform::RGB || t.output_type > DmaBufTransform::GRAY || !dma_buf_detail::finite_value(t.pad) || t.pad < 0.f || t.pad > 255.f)
         return -1;
     for (int i = 0; i < 3; i++)
-        if (!finite_value(t.mean[i]) || !finite_value(t.norm[i]))
+        if (!dma_buf_detail::finite_value(t.mean[i]) || !dma_buf_detail::finite_value(t.norm[i]))
             return -1;
     return 0;
 }
@@ -323,36 +316,21 @@ int VkDmaBufImage::create(const DmaBufImageInfo& info)
 }
 
 ImportDmaBufPipeline::ImportDmaBufPipeline(const VulkanDevice* dev)
-    : Pipeline(dev), fp16(false), ready(false)
+    : Pipeline(dev), fp16(false), packed_int8(false), ready(false)
 {
 }
 
 int ImportDmaBufPipeline::create(const DmaBufTransform& t, const Option& opt)
 {
     ready = false;
-    if (!VkDmaBufImage::supported(vkdev) || (opt.use_fp16_storage && !vkdev->info.support_fp16_storage()) || opt.use_bf16_storage || opt.use_bf16_packed)
+    if (!VkDmaBufImage::supported(vkdev))
     {
-        NCNN_LOGE("dma-buf requires foreign storage buffers and compatible fp32 or fp16 storage");
+        NCNN_LOGE("dma-buf requires foreign storage buffers");
         return -1;
     }
-
-    // Only the final store needs the network's precision. Compute in float32.
-    Option shader = opt;
-    shader.vulkan_device_index = vkdev->info.device_index();
-    shader.use_fp16_packed = false;
-    shader.use_fp16_arithmetic = false;
-    shader.use_fp16_uniform = false;
-    shader.use_subgroup_ops = false;
-    shader.use_cooperative_matrix = false;
-    set_optimal_local_size_xyz(8, 8, 1);
-    if (Pipeline::create(LayerShaderType::convert_dma_buf, shader, std::vector<vk_specialization_type>()) != 0)
+    if (dma_buf_detail::create_shader(*this, t, opt, packed_int8) != 0)
         return -1;
-    if (shader_info().binding_count != 4 || shader_info().push_constant_count != 25)
-    {
-        NCNN_LOGE("unexpected dma-buf shader interface");
-        return -1;
-    }
-    fp16 = opt.use_fp16_storage;
+    fp16 = !t.int8_scale_count && opt.use_fp16_storage;
     transform = t;
     ready = true;
     return 0;
@@ -360,7 +338,7 @@ int ImportDmaBufPipeline::create(const DmaBufTransform& t, const Option& opt)
 
 int ImportDmaBufPipeline::prepare(const VkDmaBufImage& image, const Option& opt, std::vector<VkMat>& bindings, std::vector<vk_constant_type>& constants) const
 {
-    if (!ready || !image.d || image.vkdev != vkdev || !opt.blob_vkallocator || opt.blob_vkallocator->vkdev != vkdev || opt.use_fp16_storage != fp16 || opt.use_bf16_storage || opt.use_bf16_packed)
+    if (!ready || !image.d || image.vkdev != vkdev || !opt.blob_vkallocator || opt.blob_vkallocator->vkdev != vkdev || (!transform.int8_scale_count && (opt.use_fp16_storage != fp16 || opt.use_bf16_storage || opt.use_bf16_packed)))
     {
         NCNN_LOGE("dma-buf import requires a matching image, pipeline, blob allocator and precision");
         return -1;
@@ -374,7 +352,7 @@ int ImportDmaBufPipeline::prepare(const VkDmaBufImage& image, const Option& opt,
         return -1;
     }
 
-    const size_t elemsize = fp16 ? 2u : 4u;
+    const size_t elemsize = t.int8_scale_count ? 1u : (fp16 ? 2u : 4u);
     const int channels = t.output_type == DmaBufTransform::GRAY ? 1 : 3;
     const uint64_t plane_bytes = ((uint64_t)t.width * t.height * elemsize + 15u) & ~uint64_t(15);
     if (plane_bytes * channels > vkdev->info.physicalDeviceProperties().limits.maxStorageBufferRange)

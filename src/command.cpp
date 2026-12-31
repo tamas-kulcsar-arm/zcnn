@@ -2825,7 +2825,8 @@ int VkCompute::record_import_dma_buf(const ImportDmaBufPipeline* pipeline, const
     d->transfer_dma_buf(bindings, true);
     const uint64_t before = d->pending_dispatch_total;
     const VkMat& output = bindings[3];
-    Mat grid(output.w, output.h, (void*)0);
+    // On devices without byte stores one invocation writes a whole 32-bit word.
+    Mat grid(output.w, pipeline->packed_int8 ? (output.h + 3) / 4 : output.h, (void*)0);
     record_pipeline(pipeline, bindings, std::vector<VkImageMat>(), constants, grid);
     d->transfer_dma_buf(bindings, false);
     if (d->pending_dispatch_total == before)

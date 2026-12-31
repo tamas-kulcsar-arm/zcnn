@@ -103,5 +103,37 @@ int main()
     t.norm[0] = 1.f;
     t.mean[2] = std::numeric_limits<float>::infinity();
     CHECK(t.validate(image) != 0);
+    t.mean[2] = 0.f;
+    CHECK(t.int8_scale_count == 0);
+    t.int8_scale_count = 1;
+#if NCNN_INT8
+    CHECK(t.validate(image) == 0);
+    t.int8_scale_count = 3;
+    t.int8_scale[2] = 0.125f;
+    CHECK(t.validate(image) == 0);
+    t.output_type = ncnn::DmaBufTransform::GRAY;
+    CHECK(t.validate(image) != 0);
+    t.int8_scale_count = 1;
+    CHECK(t.validate(image) == 0);
+    t.output_type = ncnn::DmaBufTransform::BGR;
+    t.int8_scale_count = 3;
+    t.int8_scale[2] = 0.f;
+    CHECK(t.validate(image) != 0);
+    t.int8_scale[2] = -1.f;
+    CHECK(t.validate(image) != 0);
+    t.int8_scale[2] = std::numeric_limits<float>::infinity();
+    CHECK(t.validate(image) != 0);
+    t.int8_scale[2] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(t.validate(image) != 0);
+    t.int8_scale[2] = 1.f;
+#else
+    CHECK(t.validate(image) != 0);
+#endif
+    t.int8_scale_count = -1;
+    CHECK(t.validate(image) != 0);
+    t.int8_scale_count = 2;
+    CHECK(t.validate(image) != 0);
+    t.int8_scale_count = 4;
+    CHECK(t.validate(image) != 0);
     return 0;
 }

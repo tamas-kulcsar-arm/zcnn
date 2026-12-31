@@ -7,7 +7,14 @@
 layout(binding = 0) readonly buffer plane0 { uint data0[]; };
 layout(binding = 1) readonly buffer plane1 { uint data1[]; };
 layout(binding = 2) readonly buffer plane2 { uint data2[]; };
+#if NCNN_int8_storage || NCNN_int8_packed
+layout(constant_id = 0) const float scale0 = 1.0;
+layout(constant_id = 1) const float scale1 = 1.0;
+layout(constant_id = 2) const float scale2 = 1.0;
+layout(binding = 3) writeonly buffer top_blob { sint8 top_blob_data[]; };
+#else
 layout(binding = 3) writeonly buffer top_blob { sfp top_blob_data[]; };
+#endif
 
 // Keep the block within 128 bytes including ncnn's six virtual dispatch words.
 layout(push_constant) uniform parameter
@@ -136,12 +143,8 @@ vec3 sample_crop(uvec2 xy, uvec2 extent)
     return mix(a, b, f.y);
 }
 
-void main()
+vec3 normalized_pixel(uvec2 xy)
 {
-    uvec2 xy = gl_GlobalInvocationID.xy;
-    if (xy.x >= p.outw || xy.y >= p.outh || gl_GlobalInvocationID.z != 0u)
-        return;
-
     uvec2 start = uvec2(p.left, p.top);
     uvec2 extent = uvec2(p.content_w, p.content_h);
     vec3 color = vec3(p.pad);
@@ -151,12 +154,65 @@ void main()
     uint output_type = (p.flags >> 7u) & 3u;
     if (output_type == 2u) // BGR
         color = color.bgr;
-    vec3 value = (color - vec3(p.mean0, p.mean1, p.mean2)) * vec3(p.norm0, p.norm1, p.norm2);
+    return (color - vec3(p.mean0, p.mean1, p.mean2)) * vec3(p.norm0, p.norm1, p.norm2);
+}
+
+#if NCNN_int8_storage || NCNN_int8_packed
+ivec3 quantized_pixel(uvec2 xy)
+{
+    // Same multiplier, tie breaking and symmetric saturation as Quantize_vulkan.
+    vec3 v = normalized_pixel(xy) * vec3(scale0, scale1, scale2);
+    return ivec3(float2int8(v.r), float2int8(v.g), float2int8(v.b));
+}
+#endif
+
+void main()
+{
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (xy.x >= p.outw || xy.y >= p.outh || gl_GlobalInvocationID.z != 0u)
+        return;
+
+    uint output_type = (p.flags >> 7u) & 3u;
     uint i = xy.y * p.outw + xy.x;
+#if NCNN_int8_storage
+    ivec3 value = quantized_pixel(xy);
+    i8buffer_st1(top_blob_data, i, value.r);
+    if (output_type != 3u)
+    {
+        i8buffer_st1(top_blob_data, i + p.cstep, value.g);
+        i8buffer_st1(top_blob_data, i + 2u * p.cstep, value.b);
+    }
+#elif NCNN_int8_packed
+    // Without native byte stores, own a full word so adjacent pixels never
+    // race or require atomics. Rows may cross word boundaries, channels can't.
+    uint pixels = p.outw * p.outh;
+    if (i >= (pixels + 3u) / 4u)
+        return;
+    uint first = i * 4u;
+    uvec2 cursor = uvec2(first % p.outw, first / p.outw);
+    ivec4 r = ivec4(0), g = ivec4(0), b = ivec4(0);
+    for (uint j = 0u; j < 4u && first + j < pixels; j++)
+    {
+        ivec3 value = quantized_pixel(cursor);
+        r[j] = value.r;
+        g[j] = value.g;
+        b[j] = value.b;
+        if (++cursor.x == p.outw)
+            cursor = uvec2(0u, cursor.y + 1u);
+    }
+    i8buffer_st4(top_blob_data, i, r);
+    if (output_type != 3u)
+    {
+        i8buffer_st4(top_blob_data, i + p.cstep / 4u, g);
+        i8buffer_st4(top_blob_data, i + p.cstep / 2u, b);
+    }
+#else
+    vec3 value = normalized_pixel(xy);
     buffer_st1(top_blob_data, i, afp(value.r));
     if (output_type != 3u) // Gray has only the first plane.
     {
         buffer_st1(top_blob_data, i + p.cstep, afp(value.g));
         buffer_st1(top_blob_data, i + 2u * p.cstep, afp(value.b));
     }
+#endif
 }
