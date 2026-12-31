@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#version 450
+
+// Each binding starts at the beginning of its allocation. Several planes may
+// address the same buffer, and neither a row nor a plane needs word alignment.
+layout(binding = 0) readonly buffer plane0 { uint data0[]; };
+layout(binding = 1) readonly buffer plane1 { uint data1[]; };
+layout(binding = 2) readonly buffer plane2 { uint data2[]; };
+layout(binding = 3) writeonly buffer top_blob { sfp top_blob_data[]; };
+
+// Keep the block within 128 bytes including ncnn's six virtual dispatch words.
+layout(push_constant) uniform parameter
+{
+    uint flags;
+    uint offset0;
+    uint stride0;
+    uint offset1;
+    uint stride1;
+    uint offset2;
+    uint stride2;
+    uint crop_x;
+    uint crop_y;
+    uint crop_w;
+    uint crop_h;
+    uint outw;
+    uint outh;
+    uint cstep;
+    uint left;
+    uint top;
+    uint content_w;
+    uint content_h;
+    float pad;
+    float mean0;
+    float mean1;
+    float mean2;
+    float norm0;
+    float norm1;
+    float norm2;
+} p;
+
+const uint gray8 = 1u;
+const uint rgb8 = 2u;
+const uint bgr8 = 3u;
+const uint rgba8 = 4u;
+const uint bgra8 = 5u;
+const uint nv12 = 6u;
+const uint i420 = 7u;
+const uint yuy2 = 8u;
+
+// A 32-bit load keeps the path usable without shaderInt8 or 8-bit storage.
+// The importer checks that the final word lies inside the descriptor range.
+float byte0(uint i) { return float((data0[i >> 2u] >> ((i & 3u) * 8u)) & 255u); }
+float byte1(uint i) { return float((data1[i >> 2u] >> ((i & 3u) * 8u)) & 255u); }
+float byte2(uint i) { return float((data2[i >> 2u] >> ((i & 3u) * 8u)) & 255u); }
+
+// Decode before interpolation so gamut clipping and odd crop origins agree
+// with sampling the individual RGB pixels in the original image.
+vec3 read_pixel(uvec2 xy)
+{
+    uint fmt = p.flags & 15u;
+    bool full_range = (p.flags & 64u) != 0u;
+    bool gray = ((p.flags >> 7u) & 3u) == 3u;
+    float offset = full_range ? 0.0 : 16.0;
+    float scale = full_range ? 1.0 : 255.0 / 219.0;
+    uint row = p.offset0 + xy.y * p.stride0;
+
+    if (fmt == gray8)
+        return vec3(clamp((byte0(row + xy.x) - offset) * scale, 0.0, 255.0));
+
+    if (fmt == rgb8 || fmt == bgr8 || fmt == rgba8 || fmt == bgra8)
+    {
+        uint i = row + xy.x * (fmt == rgb8 || fmt == bgr8 ? 3u : 4u);
+        vec3 rgb = vec3(byte0(i), byte0(i + 1u), byte0(i + 2u));
+        if (fmt == bgr8 || fmt == bgra8)
+            rgb = rgb.bgr;
+        rgb = clamp((rgb - offset) * scale, 0.0, 255.0);
+        return gray ? vec3(dot(rgb, vec3(0.299, 0.587, 0.114))) : rgb;
+    }
+
+    float y = (byte0(row + (fmt == yuy2 ? 2u * xy.x : xy.x)) - offset) * scale;
+    if (gray)
+        return vec3(clamp(y, 0.0, 255.0));
+
+    float u;
+    float v;
+    if (fmt == nv12)
+    {
+        uint uv = p.offset1 + (xy.y / 2u) * p.stride1 + (xy.x & ~1u);
+        u = byte1(uv) - 128.0;
+        v = byte1(uv + 1u) - 128.0;
+    }
+    else if (fmt == i420)
+    {
+        uvec2 uv = xy / 2u;
+        u = byte1(p.offset1 + uv.y * p.stride1 + uv.x) - 128.0;
+        v = byte2(p.offset2 + uv.y * p.stride2 + uv.x) - 128.0;
+    }
+    else // Y0 U Y1 V
+    {
+        uint pair_start = row + (xy.x / 2u) * 4u;
+        u = byte0(pair_start + 1u) - 128.0;
+        v = byte0(pair_start + 3u) - 128.0;
+    }
+
+    // Matrix codes in order are BT.601, BT.709 and BT.2020.
+    uint matrix_id = (p.flags >> 4u) & 3u;
+    float kr = matrix_id == 0u ? 0.299 : matrix_id == 1u ? 0.2126 : 0.2627;
+    float kb = matrix_id == 0u ? 0.114 : matrix_id == 1u ? 0.0722 : 0.0593;
+    float chroma = full_range ? 1.0 : 255.0 / 224.0;
+    float rv = 2.0 * (1.0 - kr) * chroma;
+    float bu = 2.0 * (1.0 - kb) * chroma;
+    float gu = -kb * bu / (1.0 - kr - kb);
+    float gv = -kr * rv / (1.0 - kr - kb);
+    return clamp(vec3(y + rv * v, y + gu * u + gv * v, y + bu * u), 0.0, 255.0);
+}
+
+vec3 sample_crop(uvec2 xy, uvec2 extent)
+{
+    uvec2 origin = uvec2(p.crop_x, p.crop_y);
+    uvec2 size = uvec2(p.crop_w, p.crop_h);
+    if (size == extent)
+        return read_pixel(origin + xy);
+
+    if ((p.flags & 512u) == 0u) // nearest
+        return read_pixel(origin + xy * size / extent);
+
+    // Bilinear sampling uses pixel centers and clamps both taps to the crop.
+    uvec2 last = size - 1u;
+    vec2 pos = clamp((vec2(xy) + 0.5) * vec2(size) / vec2(extent) - 0.5, vec2(0.0), vec2(last));
+    uvec2 lo = min(uvec2(pos), last);
+    uvec2 hi = min(lo + 1u, last);
+    vec2 f = fract(pos);
+    vec3 a = mix(read_pixel(origin + lo), read_pixel(origin + uvec2(hi.x, lo.y)), f.x);
+    vec3 b = mix(read_pixel(origin + uvec2(lo.x, hi.y)), read_pixel(origin + hi), f.x);
+    return mix(a, b, f.y);
+}
+
+void main()
+{
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (xy.x >= p.outw || xy.y >= p.outh || gl_GlobalInvocationID.z != 0u)
+        return;
+
+    uvec2 start = uvec2(p.left, p.top);
+    uvec2 extent = uvec2(p.content_w, p.content_h);
+    vec3 color = vec3(p.pad);
+    if (all(greaterThanEqual(xy, start)) && all(lessThan(xy - start, extent)))
+        color = sample_crop(xy - start, extent);
+
+    uint output_type = (p.flags >> 7u) & 3u;
+    if (output_type == 2u) // BGR
+        color = color.bgr;
+    vec3 value = (color - vec3(p.mean0, p.mean1, p.mean2)) * vec3(p.norm0, p.norm1, p.norm2);
+    uint i = xy.y * p.outw + xy.x;
+    buffer_st1(top_blob_data, i, afp(value.r));
+    if (output_type != 3u) // Gray has only the first plane.
+    {
+        buffer_st1(top_blob_data, i + p.cstep, afp(value.g));
+        buffer_st1(top_blob_data, i + 2u * p.cstep, afp(value.b));
+    }
+}

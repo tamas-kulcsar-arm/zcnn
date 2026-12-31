@@ -7,6 +7,9 @@
 
 #include "option.h"
 #include "pipeline.h"
+#if NCNN_LINUX_DMABUF
+#include "dma_buf.h"
+#endif
 
 namespace ncnn {
 
@@ -56,6 +59,13 @@ public:
 
     void flush_records();
     void clear_records(bool all);
+
+#if NCNN_LINUX_DMABUF
+    // Both the Vulkan import and a producer's per-frame slot lease must outlive
+    // intermediate submissions made by resolve_weights().
+    std::vector<std::shared_ptr<const void> > dma_buf_leases;
+    void transfer_dma_buf(const std::vector<VkMat>& bindings, bool acquire);
+#endif
 
     const VulkanDevice* vkdev;
 
@@ -1048,6 +1058,10 @@ void VkComputePrivate::flush_records()
 
 void VkComputePrivate::clear_records(bool all)
 {
+#if NCNN_LINUX_DMABUF
+    if (all)
+        dma_buf_leases.clear();
+#endif
     size_t remaining = 0;
     for (size_t i = 0; i < delayed_records.size(); i++)
     {
@@ -2749,6 +2763,78 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
 }
 #endif // __ANDROID_API__ >= 26
 #endif // NCNN_PLATFORM_API
+
+#if NCNN_LINUX_DMABUF
+void VkComputePrivate::transfer_dma_buf(const std::vector<VkMat>& bindings, bool acquire)
+{
+    // One barrier per imported allocation, including when several logical
+    // planes use the same VkBuffer. Binding 3 is the ordinary ncnn destination.
+    VkBufferMemoryBarrier* barriers = new VkBufferMemoryBarrier[3]();
+    uint32_t count = 0;
+    const uint32_t compute = vkdev->info.compute_queue_family_index();
+    for (int i = 0; i < 3; i++)
+    {
+        const VkMat& plane = bindings[i];
+        if ((i > 0 && plane.data == bindings[0].data) || (i > 1 && plane.data == bindings[1].data))
+            continue;
+
+        VkBufferMemoryBarrier& barrier = barriers[count++];
+        barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        barrier.srcAccessMask = acquire ? 0 : VK_ACCESS_SHADER_READ_BIT;
+        barrier.dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0;
+        barrier.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : compute;
+        barrier.dstQueueFamilyIndex = acquire ? compute : VK_QUEUE_FAMILY_FOREIGN_EXT;
+        barrier.buffer = plane.buffer();
+        barrier.size = plane.buffer_capacity();
+    }
+
+    const VkPipelineStageFlags src = acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    const VkPipelineStageFlags dst = acquire ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    if (vkdev->info.support_VK_KHR_push_descriptor())
+    {
+        vkCmdPipelineBarrier(compute_command_buffer, src, dst, 0, 0, 0, count, barriers, 0, 0);
+        delete[] barriers;
+    }
+    else
+    {
+        record r;
+        r.type = record::TYPE_buffer_barrers;
+        r.buffer_barrers.src_stage = src;
+        r.buffer_barrers.dst_stage = dst;
+        r.buffer_barrers.barrier_count = count;
+        r.buffer_barrers.barriers = barriers;
+        delayed_records.push_back(r);
+    }
+}
+
+int VkCompute::record_import_dma_buf(const ImportDmaBufPipeline* pipeline, const VkDmaBufImage& image, VkMat& dst, const Option& opt, const std::shared_ptr<const void>& lease)
+{
+    if (!pipeline || pipeline->vkdev != vkdev)
+        return -1;
+
+    std::vector<VkMat> bindings;
+    std::vector<vk_constant_type> constants;
+    const int ret = pipeline->prepare(image, opt, bindings, constants);
+    if (ret != 0)
+        return ret;
+
+    d->dma_buf_leases.push_back(image.d);
+    if (lease.use_count())
+        d->dma_buf_leases.push_back(lease);
+
+    d->transfer_dma_buf(bindings, true);
+    const uint64_t before = d->pending_dispatch_total;
+    const VkMat& output = bindings[3];
+    Mat grid(output.w, output.h, (void*)0);
+    record_pipeline(pipeline, bindings, std::vector<VkImageMat>(), constants, grid);
+    d->transfer_dma_buf(bindings, false);
+    if (d->pending_dispatch_total == before)
+        return -1;
+
+    dst = output;
+    return 0;
+}
+#endif // NCNN_LINUX_DMABUF
 
 int VkCompute::submit_and_wait()
 {

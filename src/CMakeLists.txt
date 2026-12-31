@@ -48,6 +48,9 @@ set(ncnn_SRCS
 if(ANDROID)
     list(APPEND ncnn_SRCS mat_pixel_android.cpp)
 endif()
+if(NCNN_LINUX_DMABUF)
+    list(APPEND ncnn_SRCS dma_buf.cpp)
+endif()
 
 ncnn_src_group(ncnn_SRCS "sources")
 
@@ -178,6 +181,9 @@ ncnn_add_layer(SwiGLU)
 
 if(NCNN_VULKAN)
     ncnn_add_shader(${CMAKE_CURRENT_SOURCE_DIR}/convert_ycbcr.comp)
+    if(NCNN_LINUX_DMABUF)
+        ncnn_add_shader(${CMAKE_CURRENT_SOURCE_DIR}/convert_dma_buf.comp)
+    endif()
     ncnn_add_shader(${CMAKE_CURRENT_SOURCE_DIR}/layer/vulkan/shader/vulkan_activation.comp)
     ncnn_add_shader(${CMAKE_CURRENT_SOURCE_DIR}/ncnn_glsl_ext.comp)
 endif()
@@ -206,6 +212,9 @@ else()
     add_library(ncnn STATIC ${ncnn_SRCS})
 endif()
 set_target_properties(ncnn PROPERTIES DEBUG_POSTFIX "d")
+if(NCNN_LINUX_DMABUF)
+    target_compile_features(ncnn PUBLIC cxx_std_11)
+endif()
 if(APPLE OR IOS)
     # macos / ios only accepts a.b.c.d.e where a=24bit b/c/d/e=10bit
     # 20201228 to 20.12.28
@@ -820,6 +829,7 @@ if(NCNN_INSTALL_SDK)
         c_api.h
         command.h
         cpu.h
+        dma_buf.h
         datareader.h
         expression.h
         gpu.h

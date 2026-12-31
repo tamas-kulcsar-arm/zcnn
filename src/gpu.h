@@ -340,6 +340,12 @@ public:
     int support_VK_KHR_device_group() const;
     int support_VK_KHR_driver_properties() const;
     int support_VK_KHR_external_memory() const;
+#if NCNN_LINUX_DMABUF
+    /// Enabled POSIX external memory FD extension version, or zero.
+    int support_VK_KHR_external_memory_fd() const;
+    /// Enabled DMA-BUF extension version. Check importability for each usage and FD.
+    int support_VK_EXT_external_memory_dma_buf() const;
+#endif // NCNN_LINUX_DMABUF
     int support_VK_KHR_get_memory_requirements2() const;
     int support_VK_KHR_maintenance1() const;
     int support_VK_KHR_maintenance2() const;
@@ -540,6 +546,11 @@ public:
     PFN_vkCreateDescriptorUpdateTemplateKHR vkCreateDescriptorUpdateTemplateKHR;
     PFN_vkDestroyDescriptorUpdateTemplateKHR vkDestroyDescriptorUpdateTemplateKHR;
     PFN_vkUpdateDescriptorSetWithTemplateKHR vkUpdateDescriptorSetWithTemplateKHR;
+
+#if NCNN_LINUX_DMABUF
+    /// Query the memory types compatible with an external FD on this device.
+    PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR;
+#endif // NCNN_LINUX_DMABUF
 
     // VK_KHR_get_memory_requirements2
     PFN_vkGetImageMemoryRequirements2KHR vkGetImageMemoryRequirements2KHR;

@@ -9,10 +9,17 @@
 #if NCNN_VULKAN
 
 #include "mat.h"
+#if NCNN_LINUX_DMABUF
+#include <memory>
+#endif
 
 namespace ncnn {
 
 class Pipeline;
+#if NCNN_LINUX_DMABUF
+class ImportDmaBufPipeline;
+class VkDmaBufImage;
+#endif
 #if NCNN_PLATFORM_API
 #if __ANDROID_API__ >= 26
 class ImportAndroidHardwareBufferPipeline;
@@ -63,6 +70,15 @@ public:
     void record_import_android_hardware_buffer(const ImportAndroidHardwareBufferPipeline* pipeline, const VkImageMat& src, const VkMat& dst);
 #endif // __ANDROID_API__ >= 26
 #endif // NCNN_PLATFORM_API
+
+#if NCNN_LINUX_DMABUF
+    /** Record a foreign queue acquire, fused image conversion and release. The producer
+     *  must be finished (e.g. DQBUF or a signalled acquire fence). Provide a per-frame
+     *  lease or hold the slot until submit_and_wait completes. On failure discard/reset
+     *  this command. Retain the pipeline and blob allocator through submission.
+     *  Keep dst until completion or pass it to an extractor on the same command. */
+    int record_import_dma_buf(const ImportDmaBufPipeline* pipeline, const VkDmaBufImage& image, VkMat& dst, const Option& opt, const std::shared_ptr<const void>& lease = std::shared_ptr<const void>());
+#endif
 
     int submit_and_wait();
 

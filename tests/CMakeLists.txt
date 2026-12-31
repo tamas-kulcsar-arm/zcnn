@@ -223,3 +223,15 @@ foreach(name binaryop_3 convolution convolution_2 convolution3d convolutiondepth
         set_tests_properties(test_${name} PROPERTIES COST 2)
     endif()
 endforeach()
+
+if(NCNN_LINUX_DMABUF)
+    add_executable(test_dma_buf test_dma_buf.cpp)
+    target_link_libraries(test_dma_buf PRIVATE ncnn)
+    add_test(NAME test_dma_buf COMMAND test_dma_buf)
+
+    # Real heaps and cameras require device permissions. Never open them in CTest.
+    foreach(probe IN ITEMS test_dma_buf_shader test_dma_buf_camera test_dma_buf_gpu)
+        add_executable(${probe} EXCLUDE_FROM_ALL ${probe}.cpp)
+        target_link_libraries(${probe} PRIVATE ncnn)
+    endforeach()
+endif()

@@ -384,6 +384,10 @@ public:
     int support_VK_KHR_device_group;
     int support_VK_KHR_driver_properties;
     int support_VK_KHR_external_memory;
+#if NCNN_LINUX_DMABUF
+    int support_VK_KHR_external_memory_fd;
+    int support_VK_EXT_external_memory_dma_buf;
+#endif // NCNN_LINUX_DMABUF
     int support_VK_KHR_get_memory_requirements2;
     int support_VK_KHR_maintenance1;
     int support_VK_KHR_maintenance2;
@@ -782,6 +786,10 @@ int GpuInfoPrivate::query_extensions()
     support_VK_KHR_device_group = 0;
     support_VK_KHR_driver_properties = 0;
     support_VK_KHR_external_memory = 0;
+#if NCNN_LINUX_DMABUF
+    support_VK_KHR_external_memory_fd = 0;
+    support_VK_EXT_external_memory_dma_buf = 0;
+#endif // NCNN_LINUX_DMABUF
     support_VK_KHR_get_memory_requirements2 = 0;
     support_VK_KHR_maintenance1 = 0;
     support_VK_KHR_maintenance2 = 0;
@@ -857,6 +865,12 @@ int GpuInfoPrivate::query_extensions()
             support_VK_KHR_driver_properties = exp.specVersion;
         else if (strcmp(exp.extensionName, "VK_KHR_external_memory") == 0)
             support_VK_KHR_external_memory = exp.specVersion;
+#if NCNN_LINUX_DMABUF
+        else if (strcmp(exp.extensionName, "VK_KHR_external_memory_fd") == 0)
+            support_VK_KHR_external_memory_fd = exp.specVersion;
+        else if (strcmp(exp.extensionName, "VK_EXT_external_memory_dma_buf") == 0)
+            support_VK_EXT_external_memory_dma_buf = exp.specVersion;
+#endif // NCNN_LINUX_DMABUF
         else if (strcmp(exp.extensionName, "VK_KHR_get_memory_requirements2") == 0)
             support_VK_KHR_get_memory_requirements2 = exp.specVersion;
         else if (strcmp(exp.extensionName, "VK_KHR_maintenance1") == 0)
@@ -1042,6 +1056,16 @@ int GpuInfoPrivate::query_extensions()
 
     if (!support_VK_KHR_surface)
         support_VK_KHR_swapchain = 0;
+
+#if NCNN_LINUX_DMABUF
+    // The importer also queries dedicated allocation requirements for each buffer.
+    const bool core11 = support_VK_VERSION_1_1 && g_instance.instance_api_version >= VK_MAKE_VERSION(1, 1, 0);
+    if (!core11 && !support_VK_KHR_external_memory)
+        support_VK_KHR_external_memory_fd = 0;
+    if (!support_VK_KHR_external_memory_fd || !vkGetPhysicalDeviceExternalBufferPropertiesKHR ||
+            (!core11 && (!support_VK_KHR_get_memory_requirements2 || !support_VK_KHR_dedicated_allocation)))
+        support_VK_EXT_external_memory_dma_buf = 0;
+#endif // NCNN_LINUX_DMABUF
 
 #if __ANDROID_API__ >= 26
     if (!support_VK_EXT_queue_family_foreign)
@@ -2467,6 +2491,18 @@ int GpuInfo::support_VK_KHR_external_memory() const
     return d->support_VK_KHR_external_memory;
 }
 
+#if NCNN_LINUX_DMABUF
+int GpuInfo::support_VK_KHR_external_memory_fd() const
+{
+    return d->support_VK_KHR_external_memory_fd;
+}
+
+int GpuInfo::support_VK_EXT_external_memory_dma_buf() const
+{
+    return d->support_VK_EXT_external_memory_dma_buf;
+}
+#endif // NCNN_LINUX_DMABUF
+
 int GpuInfo::support_VK_KHR_get_memory_requirements2() const
 {
     return d->support_VK_KHR_get_memory_requirements2;
@@ -3139,10 +3175,18 @@ static int init_instance_core()
 
 static int init_instance_extension()
 {
+#if NCNN_LINUX_DMABUF
+    // Don't retain a previous instance's function pointer on loader recreation.
+    vkGetPhysicalDeviceExternalBufferPropertiesKHR = 0;
+#endif // NCNN_LINUX_DMABUF
     if (support_VK_KHR_external_memory_capabilities)
     {
         vkGetPhysicalDeviceExternalBufferPropertiesKHR = (PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR)vkGetInstanceProcAddr(g_instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
     }
+#if NCNN_LINUX_DMABUF
+    if (!vkGetPhysicalDeviceExternalBufferPropertiesKHR && g_instance.instance_api_version >= VK_MAKE_VERSION(1, 1, 0))
+        vkGetPhysicalDeviceExternalBufferPropertiesKHR = (PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR)vkGetInstanceProcAddr(g_instance, "vkGetPhysicalDeviceExternalBufferProperties");
+#endif // NCNN_LINUX_DMABUF
 
     if (support_VK_KHR_get_physical_device_properties2)
     {
@@ -4447,6 +4491,10 @@ void VulkanDevicePrivate::destroy_utility_operator()
 VulkanDevice::VulkanDevice(int device_index)
     : info(get_gpu_info(device_index)), d(new VulkanDevicePrivate(this))
 {
+#if NCNN_LINUX_DMABUF
+    vkGetMemoryFdPropertiesKHR = 0;
+    vkGetBufferMemoryRequirements2KHR = 0;
+#endif // NCNN_LINUX_DMABUF
     try_create_gpu_instance();
 
     std::vector<const char*> enabledExtensions;
@@ -4472,6 +4520,12 @@ VulkanDevice::VulkanDevice(int device_index)
         enabledExtensions.push_back("VK_KHR_driver_properties");
     if (info.support_VK_KHR_external_memory())
         enabledExtensions.push_back("VK_KHR_external_memory");
+#if NCNN_LINUX_DMABUF
+    if (info.support_VK_KHR_external_memory_fd())
+        enabledExtensions.push_back("VK_KHR_external_memory_fd");
+    if (info.support_VK_EXT_external_memory_dma_buf())
+        enabledExtensions.push_back("VK_EXT_external_memory_dma_buf");
+#endif // NCNN_LINUX_DMABUF
     if (info.support_VK_KHR_get_memory_requirements2())
         enabledExtensions.push_back("VK_KHR_get_memory_requirements2");
     if (info.support_VK_KHR_maintenance1())
@@ -5944,6 +5998,12 @@ int VulkanDevice::init_device_extension()
         vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetImageMemoryRequirements2KHR");
         vkGetBufferMemoryRequirements2KHR = (PFN_vkGetBufferMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetBufferMemoryRequirements2KHR");
     }
+#if NCNN_LINUX_DMABUF
+    if (!vkGetBufferMemoryRequirements2KHR && g_instance.instance_api_version >= VK_MAKE_VERSION(1, 1, 0) && info.api_version() >= VK_MAKE_VERSION(1, 1, 0))
+        vkGetBufferMemoryRequirements2KHR = (PFN_vkGetBufferMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetBufferMemoryRequirements2");
+    if (info.support_VK_KHR_external_memory_fd())
+        vkGetMemoryFdPropertiesKHR = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(d->device, "vkGetMemoryFdPropertiesKHR");
+#endif // NCNN_LINUX_DMABUF
 
     if (info.support_VK_KHR_maintenance1())
     {
@@ -6737,8 +6797,8 @@ int compile_spirv_module(const char* comp_data, int comp_data_size, const Option
             device_defines.append("subgroup_shuffle_relative", (properties.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) ? 1 : 0);
             device_defines.append("subgroup_clustered", (properties.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) ? 1 : 0);
             device_defines.append("subgroup_quad", (properties.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) ? 1 : 0);
-            device_defines.append("subgroup_rotate", (properties.supportedOperations & VK_SUBGROUP_FEATURE_ROTATE_BIT) ? 1 : 0);
-            device_defines.append("subgroup_rotate_relative", (properties.supportedOperations & VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT) ? 1 : 0);
+            device_defines.append("subgroup_rotate", (properties.supportedOperations & VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR) ? 1 : 0);
+            device_defines.append("subgroup_rotate_relative", (properties.supportedOperations & VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR) ? 1 : 0);
             device_defines.append("subgroup_partitioned", (properties.supportedOperations & VK_SUBGROUP_FEATURE_PARTITIONED_BIT_EXT) ? 1 : 0);
         }
         if (info.support_VK_NV_cooperative_matrix2())

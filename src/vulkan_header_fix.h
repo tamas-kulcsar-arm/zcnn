@@ -237,6 +237,48 @@ typedef VkExternalMemoryBufferCreateInfo VkExternalMemoryBufferCreateInfoKHR;
 typedef VkExportMemoryAllocateInfo VkExportMemoryAllocateInfoKHR;
 #endif // VK_KHR_external_memory
 
+#if NCNN_LINUX_DMABUF
+#ifndef VK_KHR_external_memory_fd
+#define VK_KHR_external_memory_fd                    1
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR (VkStructureType)1000074000
+#define VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR  (VkStructureType)1000074001
+#define VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR    (VkStructureType)1000074002
+typedef struct VkImportMemoryFdInfoKHR
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkExternalMemoryHandleTypeFlagBits handleType;
+    int fd;
+} VkImportMemoryFdInfoKHR;
+typedef struct VkMemoryFdPropertiesKHR
+{
+    VkStructureType sType;
+    void* pNext;
+    uint32_t memoryTypeBits;
+} VkMemoryFdPropertiesKHR;
+typedef struct VkMemoryGetFdInfoKHR
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkDeviceMemory memory;
+    VkExternalMemoryHandleTypeFlagBits handleType;
+} VkMemoryGetFdInfoKHR;
+typedef VkResult(VKAPI_PTR* PFN_vkGetMemoryFdKHR)(VkDevice device, const VkMemoryGetFdInfoKHR* pGetFdInfo, int* pFd);
+typedef VkResult(VKAPI_PTR* PFN_vkGetMemoryFdPropertiesKHR)(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, int fd, VkMemoryFdPropertiesKHR* pMemoryFdProperties);
+#endif // VK_KHR_external_memory_fd
+
+#ifndef VK_EXT_external_memory_dma_buf
+#define VK_EXT_external_memory_dma_buf 1
+#if !NCNN_SIMPLEVK
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT (VkExternalMemoryHandleTypeFlagBits)0x00000200
+#endif
+#endif // VK_EXT_external_memory_dma_buf
+
+#ifndef VK_QUEUE_FAMILY_FOREIGN_EXT
+#define VK_QUEUE_FAMILY_FOREIGN_EXT (~2U)
+#endif
+#endif // NCNN_LINUX_DMABUF
+
 #ifndef VK_KHR_descriptor_update_template
 #define VK_KHR_descriptor_update_template                            1
 #define VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO     (VkStructureType)1000085000
